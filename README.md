@@ -37,7 +37,8 @@ Everything in the app is also available from the **`hlab`** command line, built 
   each device gets a Mirror button. scrcpy is started with the same adb as the app (`ADB` environment variable),
   and its path and arguments can be changed in Settings. The button only appears when the binary runs `--version` and reports scrcpy.
 - **Stop / cleanup**: kills DHU and removes the forwards the app created. This also happens when a device
-  disconnects and when the app quits.
+  disconnects and when the app quits. A start that is still in progress (including the first image build of the
+  embedded display) can be cancelled the same way.
 - **Session windows**: Start opens a controls window per device, docked to the left of its DHU window, so each
   head unit appears with its controls attached. The DHU window stays fully native (touch, rotary, smooth video).
   Moving or resizing the controls window moves DHU with it (*Keep together*: macOS via System Events, which needs
@@ -62,7 +63,8 @@ Everything in the app is also available from the **`hlab`** command line, built 
 - **GPX routes**: plays a track in real time (or ×5 / ×20): car `location` + `speed` through DHU every second
   and, on emulators, the phone's own GPS as well (`adb emu geo fix`), so apps reading either source move together.
 - **Auto-start**: per device, DHU starts when the device connects and the server is up, and restarts after a crash
-  (3 tries per minute). A manual Stop is respected until you start it again or reconnect.
+  (3 tries in a minute, then it gives up until you start it yourself or reconnect the device). A manual Stop is
+  respected until you start it again or reconnect.
 - **Start all / Stop all**, **window tiling** (each DHU gets its own position unless the profile sets one) and
   **device names** (aliases, also usable as CLI targets).
 - **Wireless debugging**: discover (mDNS), pair with a code and connect (Android 11+), from the Wi-Fi button or `hlab`.
@@ -204,8 +206,12 @@ Settings, profiles and device assignments are one JSON file. At startup the firs
 4. the per-user file (below)
 
 Changes made in the app are saved back to that file, so it can be committed and shared with your team.
+If the file can't be read (e.g. a typo after editing it by hand), the app says so, starts with defaults and copies
+the file to `<name>.bad-<time>` before it saves anything.
 Settings → *Configuration file* shows which file is in use, can **Export…** the current setup, and can
-**Import profiles…** from another file. Unset options are left out, so the file stays small.
+**Import profiles…** from another file. Importing only adds: your own profiles, including Default, stay as they are,
+and an imported profile with the same id as one of yours is added next to it. Unset options are left out, so the file
+stays small.
 See [`docs/headunit-lab.example.json`](docs/headunit-lab.example.json).
 
 Formerly *HeadunitManager* / `hum`: the old `headunit-manager.json` file name and `HEADUNIT_MANAGER_CONFIG`

@@ -1,18 +1,16 @@
 package com.headunitlab.engine
 
-import com.headunitlab.adb.AdbClient
 import com.headunitlab.adb.AdbParser
 import com.headunitlab.adb.LogcatStream
 import com.headunitlab.adb.MdnsService
+import com.headunitlab.adb.PortTakenException
 import com.headunitlab.adb.WirelessParser
 import com.headunitlab.dhu.DhuIni
-import com.headunitlab.dhu.DhuLauncher
 import com.headunitlab.dhu.HeadUnit
 import com.headunitlab.container.ContainerDhu
 import com.headunitlab.container.ContainerRuntime
 import com.headunitlab.model.DisplayMode
 import com.headunitlab.model.VncEndpoint
-import com.headunitlab.mirror.MirrorLauncher
 import com.headunitlab.model.AdbDevice
 import com.headunitlab.model.AppSettings
 import com.headunitlab.model.DeviceRow
@@ -32,14 +30,21 @@ import com.headunitlab.route.RouteCommands
 import com.headunitlab.route.RoutePlan
 import com.headunitlab.route.playRoute
 import com.headunitlab.store.StateStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -54,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.time.LocalDateTime
@@ -79,6 +85,9 @@ class TargetException(message: String) : Exception(message)
 class DeviceManager(
     val store: StateStore = StateStore(),
     private val portAllocator: PortAllocator = PortAllocator(),
+    /** Generated DHU configs, screenshots and the container build folder go here. */
+    private val dataDir: File = StateStore.appDataDir(),
+    tools: (DeviceManager) -> EngineTools = { EngineTools.installed(it, dataDir) },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -86,6 +95,9 @@ class DeviceManager(
     val state: StateFlow<PersistedState> = persisted.asStateFlow()
     val settings: StateFlow<AppSettings> = persisted.mapState { it.settings }
     val profiles: StateFlow<List<HeadunitProfile>> = persisted.mapState { it.profiles }
+
+    /** Set when the config file couldn't be read at startup and defaults are in use. */
+    val configProblem: String? = store.loadProblem
 
     private val devices = MutableStateFlow<List<AdbDevice>>(emptyList())
     private val serverStatus = MutableStateFlow<Map<String, ServerStatus>>(emptyMap())
@@ -178,14 +190,11 @@ class DeviceManager(
             }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    private val adb = AdbClient(adbPath = ::resolvedAdbPath)
-    val launcher = DhuLauncher(
-        dhuPath = ::resolvedDhuPath,
-        generatedConfigDir = File(StateStore.appDataDir(), "generated"),
-    )
-    private val mirrorLauncher = MirrorLauncher(mirrorPath = ::resolvedMirrorPath, adbPath = ::resolvedAdbPath)
-    /** DHU in a Linux container, for profiles with the embedded display. */
-    val containers = ContainerRuntime(dockerPathSetting = { settings.value.dockerPath }, workDir = StateStore.appDataDir())
+    private val external = tools(this)
+    private val adb = external.adb
+    private val launcher = external.launcher
+    private val mirrorLauncher = external.mirror
+    private val containers = external.containers
 
     private class ActiveSession(
         val device: AdbDevice,
@@ -198,12 +207,15 @@ class DeviceManager(
         var vncPort: Int? = null,
         var dhu: HeadUnit? = null,
         var stoppedByUser: Boolean = false,
+        /** Set when DHU ended, also when that was before the session became active. */
+        var exitCode: Int? = null,
     )
 
     private val sessionsLock = Mutex()
     private val active = mutableMapOf<String, ActiveSession>()
-    /** Serials currently inside start(), to ignore double clicks. */
-    private val busy = mutableSetOf<String>()
+    /** Starts in progress by serial; cancelling one undoes what it has done so far. */
+    private val starting = mutableMapOf<String, Deferred<SessionStatus>>()
+    private var closed = false
 
     private val mirrorProcesses = ConcurrentHashMap<String, Process>()
     private val routeJobs = ConcurrentHashMap<String, Job>()
@@ -211,7 +223,7 @@ class DeviceManager(
 
     /** Devices the user stopped by hand: auto-start leaves them alone until started again or reconnected. */
     private val userStopped = ConcurrentHashMap.newKeySet<String>()
-    private val autoAttempts = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val autoLimits = ConcurrentHashMap<String, RestartLimit>()
 
     // ================================================================ paths
 
@@ -229,6 +241,7 @@ class DeviceManager(
     fun startPolling() {
         scope.launch {
             log(GLOBAL_LOG, "Config: ${store.file.absolutePath} (${store.source.label})")
+            configProblem?.let { log(GLOBAL_LOG, "ERROR: $it") }
             log(GLOBAL_LOG, "adb: ${resolvedAdbPath()}")
             log(GLOBAL_LOG, "DHU: ${resolvedDhuPath()}")
             val mirror = resolvedMirrorPath()
@@ -270,13 +283,14 @@ class DeviceManager(
 
     private suspend fun handleDisconnects(list: List<AdbDevice>) {
         val usable = list.filter { it.state.isUsable }.map { it.serial }.toSet()
-        // A reconnect clears a manual stop, so auto-start works again for that device.
+        // A reconnect clears a manual stop and a used-up limit, so auto-start works again for that device.
         userStopped.retainAll(usable)
+        autoLimits.keys.retainAll(usable)
         mirrorProcesses.keys.filter { it !in usable }.forEach(::stopMirror)
         logcats.keys.filter { it !in usable }.forEach { setLogcat(it, false) }
         routeJobs.keys.filter { it !in usable }.forEach { stopRoute(it) }
         if (!settings.value.autoStopOnDisconnect) return
-        val gone = sessionsLock.withLock { active.keys.filter { it !in usable } }
+        val gone = sessionsLock.withLock { (active.keys + starting.keys).filter { it !in usable } }
         gone.forEach { serial ->
             log(serial, "Device disconnected — stopping DHU")
             stop(serial, reason = "Device disconnected", byUser = false)
@@ -296,33 +310,25 @@ class DeviceManager(
         serverStatus.value = results
     }
 
-    /** Starts (or restarts after a crash) DHU for auto-start devices, with a small backoff. */
+    /** Starts (or restarts after a crash) DHU for auto-start devices, within [RestartLimit]. */
     private suspend fun autoStartDue(list: List<AdbDevice>) {
         val state = persisted.value
-        val now = System.currentTimeMillis()
         for (d in list) {
             if (!d.state.isUsable || d.serial !in state.autoStart || d.serial in userStopped) continue
             val profile = state.profileFor(d.serial)
             val usb = profile.transport == Transport.USB && !d.isEmulator
             if (!usb && serverStatus.value[d.serial] != ServerStatus.RUNNING) continue
-            val skip = sessionsLock.withLock { d.serial in active || d.serial in busy }
+            val skip = sessionsLock.withLock { d.serial in active || d.serial in starting }
             if (skip) continue
 
-            val attempts = autoAttempts.getOrPut(d.serial) { ArrayDeque() }
-            while (attempts.isNotEmpty() && now - attempts.first() > 60_000) attempts.removeFirst()
-            if (attempts.isNotEmpty() && now - attempts.last() < 5_000) continue
-            if (attempts.size >= 3) {
-                if (attempts.size == 3) {
-                    attempts.addLast(now)
-                    notify(d.serial, "Auto-start for ${rowTitle(d.serial)} gave up after 3 failed attempts in a minute — start it manually.")
+            when (autoLimits.getOrPut(d.serial) { RestartLimit() }.next(System.nanoTime() / 1_000_000)) {
+                RestartLimit.Decision.WAIT -> {}
+                RestartLimit.Decision.GIVE_UP ->
+                    notify(d.serial, "Auto-start for ${rowTitle(d.serial)} gave up after 3 failed attempts in a minute. Start it manually or reconnect the device.")
+                RestartLimit.Decision.START -> {
+                    log(d.serial, "Auto-start")
+                    scope.launch { startSession(d.serial, manual = false) }
                 }
-                continue
-            }
-            attempts.addLast(now)
-            log(d.serial, "Auto-start")
-            scope.launch {
-                val status = startSession(d.serial, manual = false)
-                if (status is SessionStatus.Running) autoAttempts[d.serial]?.clear()
             }
         }
     }
@@ -412,19 +418,32 @@ class DeviceManager(
     }
 
     suspend fun stopAllAndWait(): List<String> {
-        val serials = sessionsLock.withLock { active.keys.toList() }
-        serials.forEach { stop(it, reason = null, byUser = true) }
+        val serials = sessionsLock.withLock { (active.keys + starting.keys).toList() }
+        coroutineScope { serials.forEach { launch { stop(it, reason = null, byUser = true) } } }
         return serials
     }
 
-    /** Starts DHU for one device and returns the resulting status (Running or Failed). */
+    /** Starts DHU for one device and returns the resulting status: Running, Failed, or Idle when it was stopped meanwhile. */
     suspend fun startSession(serial: String, manual: Boolean = true): SessionStatus {
-        if (manual) userStopped.remove(serial)
-        sessionsLock.withLock {
-            active[serial]?.let { s -> return SessionStatus.Running(s.localPort, s.dhu?.pid ?: -1) }
-            if (serial in busy) return SessionStatus.Starting("already starting")
-            busy += serial
+        if (manual) {
+            userStopped.remove(serial)
+            autoLimits.remove(serial)
         }
+        val start = sessionsLock.withLock {
+            active[serial]?.let { s -> return SessionStatus.Running(s.localPort, s.dhu?.pid ?: -1) }
+            if (serial in starting) return SessionStatus.Starting("already starting")
+            if (closed) return SessionStatus.Failed("The engine is shutting down")
+            scope.async { launchSession(serial) }.also { starting[serial] = it }
+        }
+        return try {
+            start.await()
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive() // rethrows if it was our caller that got cancelled
+            SessionStatus.Idle
+        }
+    }
+
+    private suspend fun launchSession(serial: String): SessionStatus {
         var session: ActiveSession? = null
         try {
             val device = devices.value.firstOrNull { it.serial == serial }
@@ -493,9 +512,14 @@ class DeviceManager(
                 onExit = { code -> scope.launch { onDhuExit(serial, created, code) } },
             )
             created.dhu = dhu
-            sessionsLock.withLock { active[serial] = created }
             val running = SessionStatus.Running(created.localPort, dhu.pid, vnc)
-            setSession(serial, running)
+            // In one step, so a stop finds either the start or the running session.
+            sessionsLock.withLock {
+                created.exitCode?.let { throw IllegalStateException("DHU exited with code $it — see log") }
+                active[serial] = created
+                starting.remove(serial)
+                setSession(serial, running)
+            }
 
             if (settings.value.focusOnStart && dhu.windowed) {
                 scope.launch {
@@ -505,11 +529,15 @@ class DeviceManager(
             }
             return running
         } catch (e: Exception) {
-            _layouts.update { it - serial }
-            session?.let { cleanupForward(it) }
+            withContext(NonCancellable) {
+                _layouts.update { it - serial }
+                session?.let { endSession(it) }
+            }
+            if (e is CancellationException) throw e
             return fail(serial, e.message ?: e::class.simpleName.orEmpty())
         } finally {
-            sessionsLock.withLock { busy -= serial }
+            val me = currentCoroutineContext()[Job]
+            withContext(NonCancellable) { sessionsLock.withLock { if (starting[serial] === me) starting.remove(serial) } }
         }
     }
 
@@ -531,8 +559,7 @@ class DeviceManager(
         }
         args += listOf("-c", "/config/profile.ini")
 
-        val reservedVnc = sessionsLock.withLock { active.values.mapNotNull { it.vncPort }.toSet() }
-        val vncPort = portAllocator.allocate(5901, reservedVnc)
+        val vncPort = holdPort(FIRST_VNC_PORT)
         session.vncPort = vncPort
         val rnd = java.security.SecureRandom()
         val password = (1..8).map { "abcdefghjkmnpqrstuvwxyz23456789"[rnd.nextInt(31)] }.joinToString("")
@@ -550,16 +577,15 @@ class DeviceManager(
             val code = runCatching { process.waitFor() }.getOrDefault(-1)
             onDhuExit(serial, session, code)
         }
+        val dhu = ContainerDhu(name, process, containers)
+        session.dhu = dhu
         // Wait until the container's command pipe exists, so console commands work right away.
         val ready = withTimeoutOrNull(30_000) {
             while (process.isAlive && !containers.pipeReady(name)) delay(500)
             process.isAlive
         }
-        if (ready != true) {
-            runCatching { containers.remove(name) }
-            throw IllegalStateException("The DHU container didn't start — see the log")
-        }
-        return ContainerDhu(name, process, containers) to VncEndpoint("127.0.0.1", vncPort, password)
+        if (ready != true) throw IllegalStateException("The DHU container didn't start — see the log")
+        return dhu to VncEndpoint("127.0.0.1", vncPort, password)
     }
 
     /**
@@ -625,36 +651,55 @@ class DeviceManager(
         }
     }
 
+    /** Host ports held by sessions that are running or still starting. */
+    private val heldPorts = mutableSetOf<Int>()
+
+    private fun holdPort(preferred: Int, inUse: Set<Int> = emptySet()): Int = synchronized(heldPorts) {
+        portAllocator.allocate(preferred, heldPorts + inUse).also { heldPorts += it }
+    }
+
     private suspend fun setUpForward(device: AdbDevice, profile: HeadunitProfile, slot: Int): ActiveSession {
         val mode = if (device.isEmulator) profile.forwardMode else ForwardMode.ADB_FORWARD
-        val reservedBySessions = sessionsLock.withLock { active.values.mapNotNull { it.localPort }.toSet() }
-
         if (mode == ForwardMode.ADB_FORWARD) {
             // Reuse a forward that already points at this device's head unit server.
             adb.existingForwards(device.serial, profile.remotePort)
-                .firstOrNull { it !in reservedBySessions }
+                .firstOrNull { synchronized(heldPorts) { heldPorts.add(it) } }
                 ?.let { return ActiveSession(device, it, mode, ownsForward = false, profile = profile, slot = slot) }
         }
 
-        val reserved = reservedBySessions + adb.allForwardedHostPorts()
-        val port = portAllocator.allocate(profile.preferredLocalPort, reserved)
-        adb.forward(device, port, profile.remotePort, mode)
-        return ActiveSession(device, port, mode, ownsForward = true, profile = profile, slot = slot)
+        val refused = mutableSetOf<Int>()
+        while (true) {
+            val port = holdPort(profile.preferredLocalPort, adb.allForwardedHostPorts() + refused)
+            try {
+                adb.forward(device, port, profile.remotePort, mode)
+                return ActiveSession(device, port, mode, ownsForward = true, profile = profile, slot = slot)
+            } catch (e: Exception) {
+                // Cancelled while adb was at work: the forward may exist by now.
+                if (e is CancellationException) withContext(NonCancellable) {
+                    runCatching {
+                        if (mode == ForwardMode.EMULATOR_REDIR || port in adb.existingForwards(device.serial, profile.remotePort)) adb.removeForward(device, port, mode)
+                    }
+                }
+                synchronized(heldPorts) { heldPorts -= port }
+                if (e !is PortTakenException || refused.size >= MAX_REFUSED_PORTS) throw e
+                refused += port
+            }
+        }
     }
 
     private suspend fun onDhuExit(serial: String, session: ActiveSession, code: Int) {
         val isCurrent = sessionsLock.withLock {
+            session.exitCode = code
             if (active[serial] === session) { active.remove(serial); true } else false
         }
         if (!isCurrent) return
         _layouts.update { it - serial }
         stopRoute(serial)
-        cleanupForward(session)
+        releasePorts(session)
         log(serial, "DHU exited with code $code")
         if (session.stoppedByUser || code == 0) setSession(serial, SessionStatus.Idle)
         else {
             setSession(serial, SessionStatus.Failed("DHU exited with code $code — see log"))
-            if (serial in persisted.value.autoStart) log(serial, "Auto-start will restart it")
         }
     }
 
@@ -664,22 +709,39 @@ class DeviceManager(
 
     suspend fun stopSession(serial: String): Boolean = stop(serial, reason = null, byUser = true)
 
+    /** Ends a running session, or a start in progress. */
     private suspend fun stop(serial: String, reason: String?, byUser: Boolean): Boolean {
         if (byUser) userStopped += serial
-        val session = sessionsLock.withLock { active.remove(serial) } ?: return false
-        session.stoppedByUser = true
+        val start = sessionsLock.withLock { starting[serial] }
+        start?.cancelAndJoin()
+        val session = sessionsLock.withLock {
+            // A start cancelled before it ran never removes itself.
+            if (starting[serial] === start) starting.remove(serial)
+            active.remove(serial)
+        }
+        if (start == null && session == null) return false
         _layouts.update { it - serial }
-        stopRoute(serial)
-        session.dhu?.stop()
-        cleanupForward(session)
+        if (session != null) {
+            session.stoppedByUser = true
+            stopRoute(serial)
+            endSession(session)
+        }
         setSession(serial, if (reason == null) SessionStatus.Idle else SessionStatus.Failed(reason))
         log(serial, "Stopped${reason?.let { " ($it)" } ?: ""}")
         return true
     }
 
-    private suspend fun cleanupForward(session: ActiveSession) {
-        if (!session.ownsForward || session.localPort == null) return
-        runCatching { adb.removeForward(session.device, session.localPort, session.forwardMode) }
+    private suspend fun endSession(session: ActiveSession) {
+        withContext(Dispatchers.IO) { session.dhu?.stop() }
+        releasePorts(session)
+    }
+
+    /** Removes the session's forward (if we made it) and frees its host ports. */
+    private suspend fun releasePorts(session: ActiveSession) {
+        if (session.ownsForward && session.localPort != null) {
+            runCatching { adb.removeForward(session.device, session.localPort, session.forwardMode) }
+        }
+        synchronized(heldPorts) { heldPorts -= listOfNotNull(session.localPort, session.vncPort).toSet() }
     }
 
     fun focus(serial: String) {
@@ -759,7 +821,7 @@ class DeviceManager(
 
     /** Saves a DHU screenshot and returns its path once written. */
     suspend fun screenshot(serial: String, path: String? = null): ActionResult {
-        val target = File(path ?: File(StateStore.appDataDir(), "screenshots/${safeName(rowTitle(serial))}-${timestamp()}.png").path).absoluteFile
+        val target = File(path ?: File(dataDir, "screenshots/${safeName(rowTitle(serial))}-${timestamp()}.png").path).absoluteFile
         target.parentFile.mkdirs()
         (runningDhu(serial) as? ContainerDhu)?.let { box ->
             // Embedded: DHU writes inside the container; copy the file out.
@@ -815,7 +877,7 @@ class DeviceManager(
                         }
                     },
                 )
-            }.onFailure { if (it !is kotlinx.coroutines.CancellationException) log(serial, "Route stopped: ${it.message}") }
+            }.onFailure { if (it !is CancellationException) log(serial, "Route stopped: ${it.message}") }
             routeProgress.update { it - serial }
             routeJobs.remove(serial)
             log(serial, "Route \"$name\" finished")
@@ -968,7 +1030,7 @@ class DeviceManager(
     }
 
     fun setAutoStart(serial: String, on: Boolean) {
-        if (on) { userStopped.remove(serial); autoAttempts.remove(serial) }
+        if (on) { userStopped.remove(serial); autoLimits.remove(serial) }
         mutate { s -> s.copy(autoStart = if (on) s.autoStart + serial else s.autoStart - serial) }
     }
 
@@ -1005,18 +1067,36 @@ class DeviceManager(
             .onFailure { notify(GLOBAL_LOG, "Export failed: ${it.message}") }
     }
 
+    /** Adds the profiles of another config. Existing profiles never change; see [ProfileImport]. */
     fun importProfiles(source: File) {
         runCatching { store.read(source) }
             .onSuccess { other ->
-                other.profiles.forEach(::upsertProfile)
-                notify(GLOBAL_LOG, "Imported ${other.profiles.size} profile(s) from ${source.name}")
+                var added = emptyList<HeadunitProfile>()
+                mutate { s -> ProfileImport.merge(s.profiles, other.profiles).let { added = it.added; s.copy(profiles = it.profiles) } }
+                notify(GLOBAL_LOG, if (added.isEmpty()) "Nothing new to import from ${source.name}"
+                else "Imported ${added.size} profile(s) from ${source.name}: ${added.joinToString { it.name }}")
             }
             .onFailure { notify(GLOBAL_LOG, "Import failed: ${it.message}") }
     }
 
     private fun mutate(transform: (PersistedState) -> PersistedState) {
-        val next = persisted.updateAndGet(transform)
-        scope.launch(Dispatchers.IO) { runCatching { store.save(next) } }
+        persisted.update(transform)
+        scope.launch(Dispatchers.IO) { saveLatest() }
+    }
+
+    private val saveLock = Any()
+    private var savedState = persisted.value
+
+    /** Writes the current state unless it is already on disk. One writer at a time, so an older state never wins. */
+    private fun saveLatest() = synchronized(saveLock) {
+        val state = persisted.value
+        if (state === savedState) return@synchronized
+        runCatching { store.save(state) }
+            .onSuccess { kept ->
+                savedState = state
+                if (kept != null) notify(GLOBAL_LOG, "The configuration that couldn't be read was kept as ${kept.path}")
+            }
+            .onFailure { notify(GLOBAL_LOG, "Couldn't save the configuration to ${store.file.path}: ${it.message ?: it::class.simpleName}") }
     }
 
     // ================================================================ lifecycle
@@ -1025,9 +1105,10 @@ class DeviceManager(
     fun shutdown() = runBlocking {
         routeJobs.keys.toList().forEach(::stopRoute)
         logcats.keys.toList().forEach { setLogcat(it, false) }
-        val serials = sessionsLock.withLock { active.keys.toList() }
-        serials.forEach { stop(it, reason = null, byUser = false) }
+        val serials = sessionsLock.withLock { closed = true; (active.keys + starting.keys).toList() }
+        coroutineScope { serials.forEach { launch { stop(it, reason = null, byUser = false) } } }
         mirrorProcesses.keys.toList().forEach(::stopMirror)
+        saveLatest()
         scope.cancel()
     }
 
@@ -1077,6 +1158,8 @@ class DeviceManager(
             "Android Auto opened. On the device: ⋮ menu → \"Start head unit server\" " +
                 "(if the menu item is missing, enable developer mode: tap Version 10×)."
         const val MAX_LOG_LINES = 2000
+        private const val FIRST_VNC_PORT = 5901
+        private const val MAX_REFUSED_PORTS = 10
         /** The .wav files shipped in DHU's voice folder. */
         val VOICE_SAMPLES = listOf(
             "navhome", "navwork", "navsoh", "navgoogle", "exitnav", "howlong", "showtraffic", "showalternateroute", "pause", "nextturn",
@@ -1086,14 +1169,6 @@ class DeviceManager(
         fun stripAnsi(s: String) = s.replace(ANSI, "")
         const val COMPANION_WIDTH = 380
         const val COMPANION_MIN_HEIGHT = 640
-    }
-}
-
-private fun <T> MutableStateFlow<T>.updateAndGet(f: (T) -> T): T {
-    while (true) {
-        val prev = value
-        val next = f(prev)
-        if (compareAndSet(prev, next)) return next
     }
 }
 
